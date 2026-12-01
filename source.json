@@ -1,0 +1,11 @@
+{
+  "name": "Duy Dat - EeveeSpotify",
+  "identifier": "com.duydat555.eeveespotify.source",
+  "subtitle": "EeveeSpotify builds from upstream releases",
+  "description": "Waiting for the first successful IPA build. Apps appear here only after their IPA is published.",
+  "website": "https://github.com/duydat555/EeveeSpotifyReincarnated",
+  "iconURL": "https://raw.githubusercontent.com/duydat555/EeveeSpotifyReincarnated/Master/Assets/AppIcon/EeveeCustom%403x.png",
+  "tintColor": "#1DB954",
+  "apps": [],
+  "news": []
+}
