@@ -1,0 +1,246 @@
+name: Auto build IPA and SideStore source
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if latest release is already published
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: sidestore-publisher
+  cancel-in-progress: false
+env:
+  UPSTREAM: SideloadLabs/EeveeSpotifyReincarnated
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        name: Check latest stable upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+          FORCE: ${{ inputs.force }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$IPA_URL" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Waiting for repository secret SPOTIFY_IPA_URL (direct HTTPS URL to a decrypted vanilla Spotify IPA)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api "repos/$UPSTREAM/releases/latest" > "$RUNNER_TEMP/upstream.json"
+          TAG=$(jq -r .tag_name "$RUNNER_TEMP/upstream.json")
+          RELEASE_ID=$(jq -r .id "$RUNNER_TEMP/upstream.json")
+          UPDATED=$(jq -r .updated_at "$RUNNER_TEMP/upstream.json")
+          SHA=$(gh api "repos/$UPSTREAM/commits/$(jq -rn --arg tag "$TAG" '$tag|@uri')" --jq .sha)
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [ ! -f sidestore/build-state.json ]; then mkdir -p sidestore; echo '{}' > sidestore/build-state.json; fi
+          LAST=$(jq -r '.release_id // ""' sidestore/build-state.json)
+          LAST_UPDATED=$(jq -r '.updated_at // ""' sidestore/build-state.json)
+          if [ "$FORCE" != true ] && [ "$LAST" = "$RELEASE_ID" ] && [ "$LAST_UPDATED" = "$UPDATED" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Latest release $TAG is already built." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf 'build=true\nsha=%s\ntag=%s\n' "$SHA" "$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building upstream release $TAG at commit $SHA." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.build == 'true'
+        with:
+          name: upstream-release
+          path: ${{ runner.temp }}/upstream.json
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: publisher
+      - uses: actions/checkout@v4
+        with:
+          repository: SideloadLabs/EeveeSpotifyReincarnated
+          ref: ${{ needs.check.outputs.sha }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: upstream-release
+          path: publisher/sidestore
+      - name: Download and validate vanilla IPA
+        env:
+          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+          IPA_SHA256: ${{ vars.SPOTIFY_IPA_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$IPA_URL" == https://* ]] || { echo "::error::SPOTIFY_IPA_URL must be HTTPS"; exit 1; }
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$IPA_URL" -o "$RUNNER_TEMP/spotify.ipa"
+          unzip -tq "$RUNNER_TEMP/spotify.ipa" >/dev/null
+          if [ -n "$IPA_SHA256" ]; then
+            printf '%s  %s\n' "$IPA_SHA256" "$RUNNER_TEMP/spotify.ipa" | shasum -a 256 -c -
+          fi
+      - name: Install dependencies using upstream setup script
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          bash setup-build-ipa.sh --skip-run
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          xcodebuild -downloadComponent MetalToolchain
+      - name: Build from released upstream source
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          bash build-ipa-local.sh "$RUNNER_TEMP/spotify.ipa"
+          IPAS=(Outputs/IPAS/*.ipa)
+          [ "${#IPAS[@]}" -eq 1 ] && [ -f "${IPAS[0]}" ]
+          cp "${IPAS[0]}" "$RUNNER_TEMP/EeveeSpotify.ipa"
+      - name: Generate SideStore metadata from built IPA
+        working-directory: publisher
+        env:
+          RELEASE_TAG: sidestore-${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          python3 - "$RUNNER_TEMP/EeveeSpotify.ipa" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import plistlib
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          
+          ipa = Path(sys.argv[1])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release_tag = os.environ["RELEASE_TAG"]
+          build = str(os.environ["GITHUB_RUN_NUMBER"])
+          date = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          upstream = json.loads(Path("sidestore/upstream.json").read_text())
+          icon = "https://raw.githubusercontent.com/" + repo + "/Master/Assets/AppIcon/EeveeCustom%403x.png"
+          
+          # Preserve the Spotify marketing version; use a monotonically increasing build
+          # number so SideStore can detect tweak-only updates on the same Spotify version.
+          with zipfile.ZipFile(ipa) as z:
+              mains = [n for n in z.namelist() if n.startswith("Payload/") and n.count("/") == 2 and n.endswith(".app/Info.plist")]
+              if len(mains) != 1:
+                  raise ValueError("Expected exactly one main app")
+              main_name = mains[0]
+              info = plistlib.loads(z.read(main_name))
+              if info["CFBundleIdentifier"] != "com.spotify.client":
+                  raise ValueError("Expected vanilla Spotify bundle identifier")
+              info["CFBundleVersion"] = build
+              temp_ipa = ipa.with_suffix(".tmp")
+              with zipfile.ZipFile(temp_ipa, "w") as out:
+                  for entry in z.infolist():
+                      payload = plistlib.dumps(info, fmt=plistlib.FMT_BINARY) if entry.filename == main_name else z.read(entry)
+                      out.writestr(entry, payload)
+          temp_ipa.replace(ipa)
+          
+          entitlements = set()
+          privacy = {}
+          with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(ipa) as z:
+              for name in z.namelist():
+                  if name.endswith("/Info.plist"):
+                      try:
+                          p = plistlib.loads(z.read(name))
+                      except plistlib.InvalidFileException:
+                          continue
+                      for key, value in p.items():
+                          if key.startswith("NS") and key.endswith("UsageDescription"):
+                              privacy[key] = str(value)
+                  if name.endswith("/"):
+                      continue
+                  with z.open(name) as entry:
+                      magic = entry.read(4)
+                  if magic not in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xfe\xed\xfa\xcf"):
+                      continue
+                  binary = Path(directory) / "binary"
+                  binary.write_bytes(z.read(name))
+                  result = subprocess.run(["ldid", "-e", str(binary)], check=True, capture_output=True)
+                  if result.stdout.strip():
+                      entitlements.update(plistlib.loads(result.stdout))
+          entitlements.difference_update({"application-identifier", "com.apple.developer.team-identifier"})
+          
+          source_path = Path("source.json")
+          source = json.loads(source_path.read_text())
+          previous_apps = source.get("apps", [])
+          previous = next((a for a in previous_apps if a["bundleIdentifier"] == info["CFBundleIdentifier"]), {})
+          entry = {
+              "version": str(info["CFBundleShortVersionString"]),
+              "buildVersion": build,
+              "marketingVersion": str(info["CFBundleShortVersionString"]) + " / EeveeSpotify " + upstream["tag_name"],
+              "date": date,
+              "localizedDescription": (upstream.get("body") or "")[:6000],
+              "downloadURL": "https://github.com/" + repo + "/releases/download/" + release_tag + "/EeveeSpotify.ipa",
+              "size": ipa.stat().st_size,
+              "minOSVersion": str(info.get("MinimumOSVersion", "15.0")),
+          }
+          app = {
+              "name": "EeveeSpotify",
+              "bundleIdentifier": info["CFBundleIdentifier"],
+              "developerName": "SideloadLabs • personal build by " + repo.split("/")[0],
+              "localizedDescription": "Built from the tagged EeveeSpotifyReincarnated upstream release. Sign with SideStore.",
+              "iconURL": icon,
+              "tintColor": "#1DB954",
+              "versions": [entry] + previous.get("versions", [])[:19],
+              "appPermissions": {"entitlements": sorted(entitlements), "privacy": privacy},
+          }
+          source.update(description="EeveeSpotify builds published automatically from stable upstream releases.", apps=[app])
+          state = {
+              "release_id": str(upstream["id"]),
+              "updated_at": upstream["updated_at"],
+              "upstream_sha": os.environ["UPSTREAM_SHA"],
+              "tag": upstream["tag_name"],
+              "published_at": date,
+          }
+          source_path.write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n")
+          Path("sidestore/build-state.json").write_text(json.dumps(state, indent=2) + "\n")
+          digest = hashlib.file_digest(ipa.open("rb"), "sha256").hexdigest()
+          Path(str(ipa) + ".sha256").write_text(digest + "  EeveeSpotify.ipa\n")
+          Path("sidestore/release-notes.md").write_text(
+              "Upstream: " + upstream["html_url"] + "\n\nCommit: " + state["upstream_sha"] +
+              "\n\nSpotify: " + entry["version"] + "\n\nSideStore build: " + build +
+              "\n\nIPA SHA256: " + digest + "\n\n" + entry["localizedDescription"] + "\n"
+          )
+          
+          PY
+      - name: Verify final IPA after assigning update build number
+        working-directory: upstream
+        run: python3 Scripts/oracle-audit-ipa.py "$RUNNER_TEMP/EeveeSpotify.ipa"
+      - name: Publish IPA release, then update source
+        working-directory: publisher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: sidestore-${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "EeveeSpotify $UPSTREAM_TAG (build $GITHUB_RUN_NUMBER)" --notes-file sidestore/release-notes.md
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/EeveeSpotify.ipa" source.json "$RUNNER_TEMP/EeveeSpotify.ipa.sha256" --repo "$GITHUB_REPOSITORY"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add source.json sidestore/build-state.json
+          git commit -m "Publish SideStore source for $UPSTREAM_TAG (build $GITHUB_RUN_NUMBER)"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          echo "Source: https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/source.json" >> "$GITHUB_STEP_SUMMARY"
+
