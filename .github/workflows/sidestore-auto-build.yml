@@ -28,7 +28,7 @@ jobs:
         name: Check latest stable upstream release
         env:
           GH_TOKEN: ${{ github.token }}
-          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL || 'https://github.com/duydat555/EeveeSpotifyReincarnated/releases/download/spotify-input-9.2.4/com.spotify.client_v9.2.4_und3fined.ipa' }}
           FORCE: ${{ inputs.force }}
         shell: bash
         run: |
@@ -86,8 +86,8 @@ jobs:
           path: publisher/sidestore
       - name: Download and validate vanilla IPA
         env:
-          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
-          IPA_SHA256: ${{ vars.SPOTIFY_IPA_SHA256 }}
+          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL || 'https://github.com/duydat555/EeveeSpotifyReincarnated/releases/download/spotify-input-9.2.4/com.spotify.client_v9.2.4_und3fined.ipa' }}
+          IPA_SHA256: ${{ vars.SPOTIFY_IPA_SHA256 || '0cbca7e6761c71cb98ce87fd0d0f427d043a2c462842f7c581358ed587cf9793' }}
         run: |
           set -euo pipefail
           [[ "$IPA_URL" == https://* ]] || { echo "::error::SPOTIFY_IPA_URL must be HTTPS"; exit 1; }
